@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual Env
+.venv/
+venv/
+ENV/
+
+# Database
+*.db
+*.db.wal
+*.db.shm
+*.sqlite
+
+# IDE
+.vscode/
+.idea/
+.cursor/
+
+# Local Config
+config.json
+secrets.yaml
+
+# Logs
+*.log
+
+# Distribution
+dist/
+build/
+*.egg-info/

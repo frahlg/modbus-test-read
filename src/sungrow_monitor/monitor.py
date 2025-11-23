@@ -102,73 +102,19 @@ class SocketClient:
 
 # --- UI Components ---
 
-class SafetyBarWidget(Widget):
+class SafetyStatsWidget(Static):
     """
-    Visualizes battery discharge power relative to safe limits.
-    Red background = Unsafe Zone (Limit -> Max)
-    Blue bar = Current Power
-    Yellow marker = Setpoint
+    Displays safety monitor stats instead of a large bar.
     """
-    def __init__(self, max_power=6000, **kwargs):
-        super().__init__(**kwargs)
-        self.max_power = max_power
-        self.current_power = 0
-        self.safe_limit = max_power
-        self.setpoint = 0
-        self.is_unsafe = False
-
-    def update_data(self, current_power, safe_limit, setpoint, max_power=None):
-        self.current_power = abs(current_power)
-        self.safe_limit = safe_limit
-        self.setpoint = abs(setpoint)
-        if max_power:
-            self.max_power = max_power
+    def update_status(self, current, limit, setpoint, is_unsafe, reason=""):
+        status = "UNSAFE" if is_unsafe else "SAFE"
+        color = "red" if is_unsafe else "green"
         
-        # Check if unsafe
-        self.is_unsafe = self.current_power > self.safe_limit
-        self.refresh()
-
-    def render(self):
-        width = self.size.width
-        if width < 10: return Text("Safety Bar")
-
-        # Scaling factor
-        scale = width / self.max_power
-        
-        # Calculate positions
-        limit_pos = int(self.safe_limit * scale)
-        curr_pos = int(self.current_power * scale)
-        set_pos = int(self.setpoint * scale)
-        
-        # Clamp
-        limit_pos = min(max(0, limit_pos), width)
-        curr_pos = min(max(0, curr_pos), width)
-        set_pos = min(max(0, set_pos), width)
-
-        # Build the bar
-        text = Text()
-        
-        for i in range(width):
-            char = " "
-            style = "white on green" # Default Safe Zone
-
-            # Determine Background (Safe vs Unsafe Zone)
-            if i >= limit_pos:
-                style = "white on red" # Unsafe Zone
-
-            # Determine Foreground (Current Power Bar)
-            if i < curr_pos:
-                char = "█"
-                style = "blue on green" if i < limit_pos else "blue on red"
-            
-            # Determine Setpoint Marker
-            if i == set_pos:
-                char = "▼"
-                style = "yellow on green" if i < limit_pos else "yellow on red"
-            
-            text.append(char, style=style)
-
-        return text
+        content = f"""
+[bold {color}]Status: {status}[/] | Limit: {limit} W | Current: {current} W | Set: {setpoint} W
+Reason: {reason}
+"""
+        self.update(Panel(Align.center(content), title="Safety Monitor (Discharge)", border_style=color))
 
 class PowerFlowWidget(Static):
     def update_flow(self, data):
@@ -382,8 +328,7 @@ class SungrowMonitorApp(App):
             yield StatsWidget(id="stats")
             
         with Container(id="safety_container"):
-            yield Label("Safety Monitor (Discharge)", classes="label")
-            yield SafetyBarWidget(id="safety_bar")
+            yield SafetyStatsWidget(id="safety_stats")
         
         with Container(id="log_container"):
             yield RichLog(id="log")
@@ -424,32 +369,23 @@ class SungrowMonitorApp(App):
             # Update Sparkline
             history = data.get('sparkline_battery', [])
             if history:
-                 self.query_one("#stats", StatsWidget).update_cell("sparkline", "Value", f"{self._render_sparkline(history)}")
+                 # Use fixed scale for better visualization (-6000 to 6000W)
+                 self.query_one("#stats", StatsWidget).update_cell("sparkline", "Value", f"{self._render_sparkline(history, -6000, 6000)}")
 
-            # Update Safety Bar
-            # We focus on Discharge logic since that's the main safety concern in the plan
-            # But we can adapt if charging. For now, assume discharge safety bar.
-            
+            # Update Safety Stats
             battery_power = data.get('battery', 0)
-            # If charging (positive in some contexts, but here battery is signed? 
-            # logic in server maps: discharge positive or negative?
-            # server logic: if discharge, bat_p_raw is positive (if old fw) or negative (if new).
-            # Server mapping:
-            # is_discharging = (run_state & 0x4) > 0
-            # if is_discharging and bat_p_raw > 0: bat_p_raw = -bat_p_raw
-            # So discharge is negative in 'battery' field in data dict.
-            # But for the bar (0 to MAX), we want absolute watts.
-            
             current_power = abs(battery_power) 
             safe_limit = data.get('active_safe_limit', 6000)
             ems_power = data.get('ems_power', 0) # Setpoint
-            max_p = data.get('cfg_max_discharge_power', 6000)
+            reason = data.get('safe_reason', '')
             
-            safety_widget = self.query_one("#safety_bar", SafetyBarWidget)
-            safety_widget.update_data(current_power, safe_limit, ems_power, max_p)
+            is_unsafe = current_power > safe_limit
+            
+            safety_widget = self.query_one("#safety_stats", SafetyStatsWidget)
+            safety_widget.update_status(current_power, safe_limit, ems_power, is_unsafe, reason)
             
             # Flash Screen if Unsafe
-            if safety_widget.is_unsafe:
+            if is_unsafe:
                 self.screen.add_class("alert")
             else:
                 self.screen.remove_class("alert")
@@ -463,7 +399,7 @@ class SungrowMonitorApp(App):
         else:
             self.query_one("#flow", PowerFlowWidget).update(Panel("Connection Lost", title="Error"))
 
-    def _render_sparkline(self, data):
+    def _render_sparkline(self, data, min_v=-6000, max_v=6000):
         if not data: return "Waiting..."
         chars = " ▂▃▄▅▆▇█"
         
@@ -471,29 +407,18 @@ class SungrowMonitorApp(App):
         data = [x for x in data if x is not None]
         if not data: return "No Data"
         
-        min_v = min(data)
-        max_v = max(data)
+        # Fixed range span
         span = max_v - min_v
+        if span <= 0: span = 1
         
         res = ""
-        # If constant value (span=0)
-        if span == 0:
-            # Determine if it's "zero" or "high constant"
-            # Heuristic: if value is close to 0, show low line. 
-            # If high, show high line? Or just middle?
-            # Usually middle "▄" is safest for constant non-zero. 
-            # Low " " for zero.
-            val = data[0]
-            if abs(val) < 10: # Noise floor
-                char = chars[0] # Low
-            else:
-                char = chars[3] # Middle
-            return char * len(data)
-            
         for x in data:
+            # Clamp value within range
+            val = max(min_v, min(max_v, x))
+            
             # Normalize 0..7
-            # Add small epsilon to span to avoid division by zero in edge cases
-            idx = int(((x - min_v) / (span + 1e-9)) * (len(chars) - 1))
+            idx = int(((val - min_v) / span) * (len(chars) - 1))
+            
             # Clamp index
             idx = max(0, min(len(chars)-1, idx))
             res += chars[idx]
